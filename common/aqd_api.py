@@ -33,6 +33,7 @@ from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import origin_pin  # noqa: E402  AQD_ORIGIN_IP: call the origin directly, bypassing Cloudflare
+import ingest_pause  # noqa: E402  server-driven pause: 503 ingest_paused -> sleep Retry-After, retry the same item
 
 ROOT = os.environ.get("AQD_ROOT", "C:/aqd").replace("\\", "/")
 BASE = os.environ.get("AQD_BASE", "https://anuongquanhday.com")
@@ -53,6 +54,9 @@ MAX_FETCH_BYTES = 30 * 1024 * 1024
 UPLOAD_WORKERS = int(os.environ.get("AQD_UPLOAD_WORKERS", "5"))
 # URL photos: "server" = POST {image_urls} so the site downloads them (fallback to local fetch per URL the server
 # rejects); "local" = old behaviour (fetch into memory here, shrink, multipart upload).
+PAUSE = ingest_pause.Pause(os.path.join(SESSION_DIR, "ingest_pause.json"),
+                           stop_check=lambda: os.path.exists(ROOT + "/STOP_ALL"))
+WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 THROTTLE = float(os.environ.get("AQD_THROTTLE", "0"))
 import threading as _thr_mod
 _THR_LOCK = _thr_mod.Lock(); _THR = [0.0]
@@ -279,7 +283,11 @@ class AQD:
         forced = False
         if THROTTLE:
             retries = 0
-        for attempt in range(retries + 1):
+        attempt = -1
+        while True:
+            attempt += 1
+            if method.upper() in WRITE_METHODS:
+                PAUSE.wait()  # the server (or a heartbeat) said ingest is paused: do not even send
             if THROTTLE:
                 with _THR_LOCK:
                     w = _THR[0] + THROTTLE - time.time()
@@ -303,6 +311,17 @@ class AQD:
                 forced = True
                 self.tokens.access(force=True)
                 continue
+            if r.status_code == 503:
+                try:
+                    paused_body = r.json()
+                except ValueError:
+                    paused_body = None
+                if ingest_pause.is_paused_response(503, paused_body):
+                    # not an error and not a retry: wait, then send the very same request again (any method, any retries)
+                    PAUSE.enter(ingest_pause.retry_after(r.headers, paused_body))
+                    PAUSE.wait()
+                    attempt -= 1
+                    continue
             if r.status_code in retry_status and attempt < retries:
                 ra = r.headers.get("Retry-After")
                 time.sleep(float(ra) if ra and ra.isdigit() else min(2 ** attempt, 20)); continue
