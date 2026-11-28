@@ -8,13 +8,17 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "common"))
 import heartbeat  # noqa: E402
+import ingest_pause  # noqa: E402
 
 CRAWLER = os.environ.get("HB_TEST_CRAWLER", "script_google_map")
 
 
 class FakeResponse:
-    def __init__(self, status):
-        self.status = status
+    def __init__(self, status, body=None):
+        self.status, self.body = status, body
+
+    def read(self):
+        return json.dumps(self.body if self.body is not None else {"recorded": True}).encode()
 
     def getcode(self):
         return self.status
@@ -36,6 +40,8 @@ class FakeOpener:
         outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
         if isinstance(outcome, Exception):
             raise outcome
+        if isinstance(outcome, tuple):
+            return FakeResponse(*outcome)
         if outcome >= 400:
             raise urllib.error.HTTPError(request.full_url, outcome, "x", {}, io.BytesIO(b"{}"))
         return FakeResponse(outcome)
@@ -51,7 +57,7 @@ class HeartbeatTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.clock = [1_000_000.0]
-        env = {"CRAWLER_HOSTNAME": "may-01", "AQD_HEARTBEAT": "1", "AQD_HEARTBEAT_EVERY_MIN": "15"}
+        env = {"CRAWLER_HOSTNAME": "may-01", "AQD_HEARTBEAT": "1", "AQD_HEARTBEAT_EVERY_MIN": "5"}
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -123,8 +129,9 @@ class HeartbeatTest(unittest.TestCase):
         hb.record_place(True, photos=3)
         self.assertTrue(hb.beat(force=True))
         hb.record_place(True, photos=1)
-        self.assertFalse(hb.beat())            # 15 minutes not yet passed
-        self.clock[0] += 15 * 60
+        self.clock[0] += 299
+        self.assertFalse(hb.beat())            # 5 minutes not yet passed
+        self.clock[0] += 1
         self.assertTrue(hb.beat())
         self.assertEqual([1, 1], [b["processed_count"] for b in opener.bodies()])
         self.assertEqual("running", opener.bodies()[1]["status"])
@@ -218,6 +225,101 @@ class HeartbeatTest(unittest.TestCase):
             self.assertTrue(hb.beat(force=True))
         self.assertEqual("Bearer file-token", opener.requests[0].get_header("Authorization"))
         self.assertEqual("https://staging.example.test/v1/ingest/heartbeats", opener.requests[0].full_url)
+
+
+class PauseAndCadenceTest(HeartbeatTest):
+    """script_google_map#33: heartbeat at least every 5 minutes, carries the version, learns `paused`, never stops the crawl."""
+
+    def setUp(self):
+        super().setUp()
+        self.pause = ingest_pause.Pause(os.path.join(self.dir, "p.json"), sleep=lambda s: None,
+                                        now=lambda: self.clock[0], log=lambda m: None)
+
+    def make(self, opener, token="tok-secret", **kw):
+        return heartbeat.Heartbeat(CRAWLER, self.dir, base="https://example.test/", token=token, opener=opener,
+                                   now=lambda: self.clock[0], pause=self.pause, **kw)
+
+    def test_the_interval_is_never_longer_than_five_minutes(self):
+        with mock.patch.dict(os.environ, {"AQD_HEARTBEAT_EVERY_MIN": "60"}):
+            self.assertEqual(300, self.make(FakeOpener(201)).every)
+        with mock.patch.dict(os.environ, {"AQD_HEARTBEAT_EVERY_MIN": ""}):
+            self.assertEqual(300, self.make(FakeOpener(201)).every)
+        with mock.patch.dict(os.environ, {"AQD_HEARTBEAT_EVERY_MIN": "2"}):
+            self.assertEqual(120, self.make(FakeOpener(201)).every)
+
+    def test_the_host_and_the_version_are_in_the_body(self):
+        opener = FakeOpener(201)
+        self.assertTrue(self.make(opener, version="abc1234").beat(force=True))
+        body = opener.bodies()[0]
+        self.assertEqual("may-01", body["host"])
+        self.assertTrue(body["note"].startswith("v=abc1234"))
+
+    def test_host_defaults_to_the_machine_hostname(self):
+        opener = FakeOpener(201)
+        with mock.patch.dict(os.environ, {"CRAWLER_HOSTNAME": ""}), mock.patch.object(heartbeat.socket, "gethostname",
+                                                                                      return_value="Mac-mini"):
+            self.make(opener).beat(force=True)
+        self.assertEqual("Mac-mini", opener.bodies()[0]["host"])
+
+    def test_tick_sends_every_five_minutes_and_not_in_between(self):
+        opener = FakeOpener(201)
+        hb = self.make(opener)
+        sent = []
+        for _ in range(16):
+            sent.append(hb.tick("fetching"))
+            self.clock[0] += 60
+        self.assertEqual([True, False, False, False, False, True, False, False, False, False, True, False, False, False, False, True],
+                         sent)
+
+    def test_a_heartbeat_answer_paused_true_puts_the_crawler_into_pause(self):
+        opener = FakeOpener((201, {"recorded": True, "paused": True, "retry_after": 120}))
+        hb = self.make(opener)
+        self.assertTrue(hb.beat(force=True))
+        self.assertTrue(self.pause.active())
+        self.clock[0] += 119
+        self.assertTrue(self.pause.active())
+        self.clock[0] += 2
+        self.assertFalse(self.pause.active())
+
+    def test_a_paused_answer_without_retry_after_waits_300(self):
+        hb = self.make(FakeOpener((201, {"paused": True})))
+        hb.beat(force=True)
+        self.clock[0] += 299
+        self.assertTrue(self.pause.active())
+
+    def test_paused_false_leaves_the_pause_and_a_missing_field_changes_nothing(self):
+        self.pause.enter(300)
+        self.make(FakeOpener((201, {"recorded": True}))).beat(force=True)   # old server: no `paused` field
+        self.assertTrue(self.pause.active())
+        self.make(FakeOpener((201, {"recorded": True, "paused": False}))).beat(force=True)
+        self.assertFalse(self.pause.active())
+
+    def test_an_unreadable_answer_still_counts_as_sent_and_does_not_pause(self):
+        class Garbage(FakeResponse):
+            def read(self):
+                return b"<html>"
+        hb = self.make(lambda request, timeout=None: Garbage(201))
+        self.assertTrue(hb.beat(force=True))
+        self.assertFalse(self.pause.active())
+
+    def test_tick_sends_an_extra_heartbeat_when_the_pause_starts_and_when_it_ends(self):
+        opener = FakeOpener(201)
+        hb = self.make(opener)
+        hb.tick("fetching")
+        self.clock[0] += 10
+        self.pause.enter(300)                      # a write got 503 ingest_paused
+        self.assertTrue(hb.tick("fetching"))       # not due by time, but the state changed
+        self.assertEqual(("idle", "paused by server"), (opener.bodies()[1]["status"], opener.bodies()[1]["activity"]))
+        self.clock[0] += 30
+        self.assertFalse(hb.tick("fetching"))      # unchanged: no extra heartbeat
+        self.clock[0] += 300
+        self.assertTrue(hb.tick("fetching"))       # resumed
+        self.assertEqual("running", opener.bodies()[2]["status"])
+
+    def test_heartbeat_failures_never_raise_and_never_touch_the_pause(self):
+        hb = self.make(FakeOpener(OSError("down")))
+        self.assertFalse(hb.tick("fetching"))
+        self.assertFalse(self.pause.active())
 
 
 if __name__ == "__main__":

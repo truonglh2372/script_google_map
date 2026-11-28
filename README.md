@@ -29,7 +29,7 @@ Khi có `AQD_YES=1`, installer chạy hết **không hỏi gì**:
 Muốn đổi giá trị thì đặt biến môi trường cùng tên trước lệnh, ví dụ `AQD_ID_SUFFIXES="1 3"`, `AQD_PARITY=odd`, `AQD_ADMIN_EMAIL=...` hoặc `AQD_ADMIN_PASSWORD=...` (dùng khi máy mới chưa có `creds.env`). Bỏ `AQD_YES` thì installer quay về chế độ hỏi từng câu như mô tả bên dưới. Lưu ý: GitHub raw có thể trễ tới khoảng 5 phút sau khi push.
 
 ## Báo cáo Slack trực tiếp (an_uong_quanh_day#1388)
-`common/slack_notify.py` gửi thẳng lên **một kênh Slack chung** qua Incoming Webhook (không qua server; heartbeat `/v1/ingest/heartbeats` đã bỏ):
+`common/slack_notify.py` gửi thẳng lên **một kênh Slack chung** qua Incoming Webhook (không qua server; heartbeat gửi riêng lên server, xem mục "Tên host của server gốc, tạm dừng theo server và heartbeat"):
 - **Mỗi 4 giờ** (`AQD_REPORT_EVERY_H`): trạng thái 🟢 chạy / 🟡 kẹt / 🔴 lỗi / ⚫ dừng, vị trí (`gmaps even, list pages 1..40, đang cào #23701..#23750`), số liệu 4 giờ qua (quán, ảnh, review, upload ok/fail), lần thành công cuối, lỗi gần nhất + việc cần làm, giờ gửi báo cáo (UTC+7).
 - **Bắt đầu / dừng** bình thường (file STOP, hết `--limit`, Ctrl+C).
 - **Cảnh báo ngay** (🔴, nhắc `SLACK_ALERT_MENTION`): `crash` (exception thoát process), `disk_low` (ổ < `AQD_DISK_MIN_GB`, mặc định 5 GB), `captcha` (Maps captcha / unusual traffic), `signin_required` (Chrome CDP chưa đăng nhập Google), `http_503` khi server quá tải 2 lần và crawler tự tạo `STOP`. Không nhắc: `google_cutoff` (Maps chặn → nghỉ 2h), `rate_limited` (3 trang rỗng / thin / giới hạn liên tiếp → nghỉ).
@@ -79,15 +79,24 @@ Crawler không có giờ nghỉ cố định, nên job dọn chạy theo lịch:
 Đường Viettel → Cloudflare SG hay mất gói nên gọi API qua Cloudflare chậm. Thêm **một dòng** vào `creds.env` (hoặc biến môi trường) để gọi thẳng server gốc:
 
 ```
-AQD_ORIGIN_IP=<IP server gốc, chủ dự án đưa>
+AQD_ORIGIN_IP=origin.anuongquanhday.com
 ```
+
+(`AQD_ORIGIN_IP` nhận **tên host** hoặc **một địa chỉ IP**; xem mục kế tiếp. Dùng tên host thì chuyển server chỉ cần đổi bản ghi DNS, không phải sửa từng máy.)
 
 - Giống `curl --resolve`: chỉ việc tra DNS của host trong `AQD_BASE` được thay bằng IP đó. URL, SNI, header `Host` và việc kiểm tra chứng chỉ vẫn dùng tên `anuongquanhday.com`, nên chứng chỉ phải khớp tên (server gốc có sẵn chứng chỉ Let's Encrypt cho tên này). **Không bao giờ tắt kiểm tra TLS**; token / đăng nhập admin không đổi.
 - Chỉ pin đúng host của `AQD_BASE`; Google, Foody, CDN ảnh... vẫn tra DNS bình thường.
-- `AQD_BASE` phải là `https://...` và `AQD_ORIGIN_IP` phải là đúng một địa chỉ IP, không thì client admin báo lỗi ngay (`OriginPinError`). Để trống / không có dòng này = như cũ (qua Cloudflare).
+- `AQD_BASE` phải là `https://...` và `AQD_ORIGIN_IP` phải là đúng một địa chỉ IP hoặc một tên host hợp lệ, không thì client admin báo lỗi ngay (`OriginPinError`). Để trống / không có dòng này = như cũ (qua Cloudflare).
 - **Bỏ:** xoá dòng đó rồi khởi động lại crawler. Chạy lại installer và chọn ghi đè `creds.env` sẽ mất dòng này (khi đó crawler lại đi qua Cloudflare, vẫn chạy được); thêm lại sau khi cài.
 - Kiểm tra trên máy: `curl -s -o /dev/null -w '%{http_code} %{time_total}\n' --resolve anuongquanhday.com:443:<IP> https://anuongquanhday.com/up` phải ra `200`.
 - Test offline: `python3 tools/test_origin_pin.py` (server TLS thật ở 127.0.0.1 với CA tạm; phần `requests` cần `pip install -r requirements.txt`).
+
+## Tên host của server gốc, tạm dừng theo server và heartbeat (script_google_map#33, an_uong_quanh_day#1651)
+- **`AQD_ORIGIN_IP=origin.anuongquanhday.com`** (bản ghi DNS-only, không qua Cloudflare). Tên host được tra bằng `getaddrinfo` **thật của hệ điều hành** (không bao giờ qua chính cái pin), nhớ kết quả và **tra lại mỗi 5 phút**; tra lỗi thì giữ IP tốt gần nhất và ghi cảnh báo `origin_pin`; chưa từng tra được thì tạm đi DNS bình thường. Giá trị là IP hoặc để trống thì giữ nguyên như cũ. TLS, SNI và `Host` vẫn là tên trong `AQD_BASE`, **không bao giờ tắt kiểm tra chứng chỉ**.
+- **Server tạm dừng ghi (`ingest_paused`).** Khi chủ dự án bật công tắc trên server, mọi ghi (POST/PUT/PATCH/DELETE tới `/v1/admin/*`, `/v1/ingest/*`, kể cả POST ảnh) trả `503` + `Retry-After` + `{"error":"ingest_paused","retry_after":300}`. Crawler **ngủ `Retry-After` giây (mặc định 300, tối đa 900) rồi gửi lại đúng mục đó**: không đánh dấu lỗi, không đếm lỗi, không bỏ mục nào, vào/ra tạm dừng chỉ ghi log một lần. Các 503 khác và 5xx khác xử lý như cũ. Trạng thái dừng nằm ở `<root>/.aqd_session/ingest_pause.json` để `alt.py` và mọi `safe_run.py` cùng biết.
+- **`STOP_ALL` vẫn là đường dự phòng**: tạo file là dừng như cũ, kể cả khi đang chờ tạm dừng.
+- **Heartbeat** (`common/heartbeat.py`, `POST /v1/ingest/heartbeats`) bật lại: cần `AQD_INGEST_TOKEN` (token ingest client, Admin → Ingest clients) trong `creds.env`; không có token thì bỏ qua. Gửi tối thiểu **mỗi 5 phút** khi `alt.py` chạy (thêm một cái khi bắt đầu/kết thúc tạm dừng) với `crawler`, `host` (tên máy), `status`, bộ đếm và phiên bản (`v=<git sha>`) trong `note`. Câu trả lời có `"paused": true/false`: `true` đưa crawler vào tạm dừng (kể cả lúc đang rảnh), `false` thoát. Heartbeat lỗi không bao giờ dừng crawler. `AQD_HEARTBEAT=0` tắt.
+- Test offline: `python3 tools/test_origin_pin.py`, `python3 tools/test_ingest_pause.py`, `python3 tools/test_heartbeat.py` (không dùng mạng, không ngủ thật).
 
 ## Dữ liệu Google thêm (từ 17/10/2026)
 Khi fetch một quán, `maps_fetch.py` lấy thêm các dữ liệu dưới đây, **không tốn thêm request nào tới Google** (đọc ngay từ JSON preview vốn đã tải):
@@ -301,7 +310,9 @@ python tools/test_id_filter.py          # lọc ID theo đuôi + parity (cả wi
 python tools/test_list_paging.py        # list từng phần: ETA, cửa sổ trang, AQD_FETCH_LIMIT, fallback server cũ
 python tools/test_audit_gaps.py         # #1083 review 50 + phân trang, #1084 ảnh gửi 0 + replay, #1085 ổ đĩa, #1087 thin
 python tools/test_no_streetview.py      # #681: không tải ảnh Street View lên, không đặt làm ảnh bìa
-python tools/test_origin_pin.py         # an_uong_quanh_day#1058: AQD_ORIGIN_IP gọi thẳng server gốc, TLS vẫn kiểm tra theo tên
+python tools/test_origin_pin.py         # an_uong_quanh_day#1058: AQD_ORIGIN_IP gọi thẳng server gốc (IP hoặc tên host), TLS vẫn kiểm tra theo tên
+python tools/test_ingest_pause.py       # script_google_map#33: 503 ingest_paused -> ngủ Retry-After, gửi lại đúng mục đó
+python tools/test_heartbeat.py          # script_google_map#33: heartbeat mỗi 5 phút, paused -> tạm dừng
 python tools/test_disk_cleanup.py       # dọn ổ: vùng cấm, lịch, Slack, cảnh báo disk_low khi dọn 0 byte (đo ổ kiểu Windows giả lập), cache Chrome
 python tools/test_watchdog_cdp.py       # watchdog: connect CDP đầy đủ (server CDP giả treo websocket), khởi động lại Chrome sau N lần, cooldown, giới hạn/ngày
 powershell -File tools/test_installer_stream.ps1   # Nat -Stream (tiến độ pip) + tín hiệu sống + timeout

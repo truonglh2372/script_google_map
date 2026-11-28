@@ -18,12 +18,17 @@ Contract: the heartbeat table merged in web #1024 (`crawler_heartbeats`) and the
 - Counts accumulate in <state dir>/heartbeat_state.json, so several short-lived processes (one per pass) add up, and a
   failed send keeps them (and the same body with the same Idempotency-Key) for the next try, so a retry is never
   counted twice. New counts start a new heartbeat. A 409/422 answer drops that body (it would be refused forever).
-- At most one heartbeat every AQD_HEARTBEAT_EVERY_MIN minutes (default 15) unless force=True. Send one when idle too:
-  the report calls a crawler silent after OPS_REPORT_CRAWLER_SILENT_HOURS without a heartbeat.
+- At most one heartbeat every AQD_HEARTBEAT_EVERY_MIN minutes (default and maximum 5; script_google_map#33) unless
+  force=True. Send one when idle too: the report calls a crawler silent after OPS_REPORT_CRAWLER_SILENT_HOURS without a
+  heartbeat. `tick()` is the loop helper: beat when due, plus one extra beat whenever the server pause starts or ends.
+- The answer carries `"paused": bool` (+ `"retry_after"`), web an_uong_quanh_day#1651: paused true puts the crawler into
+  the shared server pause (ingest_pause.py), false leaves it, a missing field changes nothing. The note carries the
+  crawler version ("v=<git short sha>"). A heartbeat failure never stops crawling.
 """
 import json, os, re, shutil, socket, sys, time, urllib.error, urllib.request, uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ingest_pause  # noqa: E402
 import origin_pin  # noqa: E402
 
 PATH = "/v1/ingest/heartbeats"
@@ -70,7 +75,7 @@ def _cut(value, limit):
 
 class Heartbeat:
     def __init__(self, crawler, state_dir, base=None, token=None, opener=None, now=time.time, disk_dir=None,
-                 env_file=None):
+                 env_file=None, pause=None, version=None):
         if not SLUG_RE.match(crawler or ""):
             raise ValueError("crawler must be a slug [a-z0-9_]{2,50}")
         self.crawler = crawler
@@ -90,7 +95,10 @@ class Heartbeat:
                 origin_pin.install(self.base, os.environ.get("AQD_ORIGIN_IP") or file_env.get("AQD_ORIGIN_IP") or "")
             except origin_pin.OriginPinError as e:
                 self.enabled, self.pin_error = False, str(e)
-        self.every = _int_env("AQD_HEARTBEAT_EVERY_MIN", 15) * 60
+        self.every = min(_int_env("AQD_HEARTBEAT_EVERY_MIN", 5), 5) * 60
+        self.pause = pause
+        self.version = (version or "").strip() or None
+        self._last_paused = False
         self.opener = opener or urllib.request.urlopen
         self.now = now
         self.disk_dir = disk_dir or state_dir
@@ -179,7 +187,8 @@ class Heartbeat:
                 status = "running"
         started = state.get("since") or state.get("sent_at")
         window = int(max(0, self.now() - float(started))) if started else 0
-        note = "; ".join(filter(None, [",".join(issues) or None, state.get("summary")]))
+        note = "; ".join(filter(None, [f"v={self.version}" if self.version else None, ",".join(issues) or None,
+                                       state.get("summary")]))
         body = {"crawler": self.crawler,
                 "host": _cut(os.environ.get("CRAWLER_HOSTNAME") or socket.gethostname(), LIMITS["host"]) or "unknown",
                 "status": status,
@@ -215,11 +224,13 @@ class Heartbeat:
                          "Content-Type": "application/json", "Accept": "application/json"})
             with self.opener(request, timeout=15) as response:
                 code = getattr(response, "status", None) or response.getcode()
+                answer = self._answer(response)
             if not 200 <= int(code) < 300:
                 self.last_error = f"http {code}"
                 return False
             self._save({"sent_at": self.now()})
             self.last_error = None
+            self._learn_pause(answer)
             return True
         except urllib.error.HTTPError as e:
             self.last_error = f"http {e.code}"
@@ -230,3 +241,29 @@ class Heartbeat:
         except Exception as e:  # noqa: BLE001 - a heartbeat must never break the crawler
             self.last_error = type(e).__name__
         return False
+
+    # ---- server pause ----------------------------------------------------------------------------------------------
+    @staticmethod
+    def _answer(response):
+        try:
+            answer = json.loads(response.read().decode("utf-8"))
+            return answer if isinstance(answer, dict) else {}
+        except Exception:  # noqa: BLE001 - the body is optional; an unreadable one changes nothing
+            return {}
+
+    def _learn_pause(self, answer):
+        if not self.pause or not isinstance(answer.get("paused"), bool):
+            return
+        if answer["paused"]:
+            self.pause.enter(ingest_pause.retry_after({}, answer))
+        else:
+            self.pause.clear()
+
+    def tick(self, activity=None):
+        """Loop helper: send a heartbeat when due, and one extra whenever the server pause starts or ends."""
+        paused = bool(self.pause and self.pause.active())
+        changed = paused != self._last_paused
+        self._last_paused = paused
+        if paused:
+            return self.beat("paused by server", status="idle", force=changed)
+        return self.beat(activity, force=changed)

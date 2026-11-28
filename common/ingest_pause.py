@@ -105,3 +105,11 @@ class Pause:
             if self._announced:
                 self._announced = False
                 self.log("[ingest] server resumed writes; continuing")
+
+
+def default_pause(log=None):
+    """The process-wide pause of this install: <AQD_SESSION_DIR or <AQD_ROOT>/.aqd_session>/ingest_pause.json, and a
+    <AQD_ROOT>/STOP_ALL file ends a wait."""
+    root = os.environ.get("AQD_ROOT", "C:/aqd").replace("\\", "/")
+    session = os.environ.get("AQD_SESSION_DIR", root + "/.aqd_session")
+    return Pause(os.path.join(session, "ingest_pause.json"), stop_check=lambda: os.path.exists(root + "/STOP_ALL"), log=log)

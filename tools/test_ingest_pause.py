@@ -83,6 +83,19 @@ class PauseTest(unittest.TestCase):
         pause.wait()
         self.assertLessEqual(sum(self.slept), 910)
 
+    def test_default_pause_lives_in_the_session_dir_and_stops_on_stop_all(self):
+        root = os.path.join(self.dir, "root")
+        os.makedirs(root)
+        with mock.patch.dict(os.environ, {"AQD_ROOT": root, "AQD_SESSION_DIR": os.path.join(root, "sess")}):
+            pause = ingest_pause.default_pause()
+            self.assertEqual(os.path.join(root, "sess", "ingest_pause.json"), pause.path)
+            pause.enter(300)
+            self.assertTrue(os.path.exists(pause.path))
+            open(os.path.join(root, "STOP_ALL"), "w").close()
+            with self.assertRaises(ingest_pause.PauseStopped):
+                pause.wait()
+            pause.clear()
+
 
 class FakeResponse:
     def __init__(self, status, body=None, headers=None):

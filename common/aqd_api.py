@@ -54,8 +54,7 @@ MAX_FETCH_BYTES = 30 * 1024 * 1024
 UPLOAD_WORKERS = int(os.environ.get("AQD_UPLOAD_WORKERS", "5"))
 # URL photos: "server" = POST {image_urls} so the site downloads them (fallback to local fetch per URL the server
 # rejects); "local" = old behaviour (fetch into memory here, shrink, multipart upload).
-PAUSE = ingest_pause.Pause(os.path.join(SESSION_DIR, "ingest_pause.json"),
-                           stop_check=lambda: os.path.exists(ROOT + "/STOP_ALL"))
+PAUSE = ingest_pause.default_pause()
 WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 THROTTLE = float(os.environ.get("AQD_THROTTLE", "0"))
 import threading as _thr_mod
