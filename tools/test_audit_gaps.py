@@ -447,7 +447,9 @@ def test_slack():
     for rel in ("mac/alt.py", "windows/alt.py"):
         a = open(os.path.join(ROOT, rel), encoding="utf-8").read()
         check_true(f"{rel}: start/timer/crash hook/stop", all(x in a for x in ('slack("start"', 'slack("start_timer")',
-                   'slack("install_crash_hook")', 'slack("stop"')) and "heartbeat" not in a.lower())
+                   'slack("install_crash_hook")', 'slack("stop"')))
+        check_true(f"{rel}: server heartbeat tick (script_google_map#33) in every wait loop",
+                   "heartbeat.Heartbeat(" in a and a.count("beat(") >= 4 and "STOP_ALL" in a)
 
 
 def main():

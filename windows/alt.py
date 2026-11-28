@@ -168,9 +168,27 @@ def slack(method, *args, **kw):
 SLACK = None
 
 
+HEARTBEAT = None
+
+
+def beat():
+    """Server heartbeat (script_google_map#33): at most every 5 min, plus one when the server pause starts/ends; the
+    answer's `paused` puts the crawler into the shared pause. Best effort, never stops or slows the loop."""
+    global HEARTBEAT
+    try:
+        if HEARTBEAT is None:
+            if R not in sys.path: sys.path.insert(0, R)
+            import heartbeat, ingest_pause, slack_notify
+            HEARTBEAT = heartbeat.Heartbeat("script_google_map", R, env_file=CREDS, pause=ingest_pause.default_pause(),
+                                            version=slack_notify.git_version(R))
+        HEARTBEAT.tick("alt.py " + LABEL)
+    except Exception:
+        pass
+
+
 def nap(sec):
     end = time.time() + sec
-    while time.time() < end and not stopall(): time.sleep(10)
+    while time.time() < end and not stopall(): beat(); time.sleep(10)
 
 
 def run(args):
@@ -178,7 +196,7 @@ def run(args):
     pr = subprocess.Popen([py, R + "/safe_run.py"] + args, stdout=out, stderr=out, cwd=R)
     while pr.poll() is None:
         if stopall(): open(R + "/STOP", "w", encoding="utf-8").close()
-        time.sleep(5)
+        beat(); time.sleep(5)
     if os.path.exists(R + "/STOP"): os.remove(R + "/STOP")
     return pr.returncode
 
@@ -198,10 +216,11 @@ slack("install_crash_hook"); slack("start_timer")
 
 def pause_blocked(sec, activity):
     end = time.time() + sec
-    while time.time() < end and not stopall(): time.sleep(10)
+    while time.time() < end and not stopall(): beat(); time.sleep(10)
 
 
 while not stopall():
+    beat()
     _free = disk_free_gb()
     if disk_low(_free):
         say(f"DISK LOW {_free:.1f} GB free < {MIN_FREE_GB:g} GB; pause {DISK_PAUSE_MIN:g} min (no fetch/push)")
